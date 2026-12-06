@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, Cursor, Read, Result as IoResult, Write};
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::str;
 
@@ -528,6 +529,14 @@ fn collapse_variants_pass(entries: &mut Vec<HistoryEntry>) -> usize {
                 &commands,
                 &mut keep[offset..offset + group.len()],
             );
+            // A header piece needs no variant to show it is garbage.
+            for (i, entry) in group.iter().enumerate() {
+                if occurrences[entry.command.as_str()] < 2
+                    && has_timestamp_piece(&entry.command, &timestamp)
+                {
+                    keep[offset + i] = false;
+                }
+            }
         }
         offset += group.len();
     }
@@ -682,6 +691,19 @@ fn digit_run(bytes: &[u8]) -> usize {
         .count()
 }
 
+/// The byte ranges of `bytes` that hold runs of ASCII digits.
+fn digit_runs(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while bytes.get(i).is_some_and(|byte| !byte.is_ascii_digit()) {
+            i += 1;
+        }
+        let start = i;
+        i += digit_run(&bytes[i..]);
+        (start < i).then_some(start..i)
+    })
+}
+
 /// Whether a complete `: <timestamp>:<duration>;` header appears inside the command.
 fn has_embedded_header(command: &str) -> bool {
     let bytes = command.as_bytes();
@@ -694,6 +716,25 @@ fn has_embedded_header(command: &str) -> bool {
         let rest = &rest[ts_len + 1..];
         let dur_len = digit_run(rest);
         dur_len > 0 && rest.get(dur_len) == Some(&b';')
+    })
+}
+
+/// Whether the command holds a header piece that typed commands don't: the
+/// first four or more digits of its own timestamp before `:` or after `: `,
+/// or a whole `<timestamp>:<duration>;` missing its leading `: `.
+fn has_timestamp_piece(command: &str, timestamp: &str) -> bool {
+    let bytes = command.as_bytes();
+    digit_runs(bytes).any(|run| {
+        let rest = &bytes[run.end..];
+        let before_colon = rest.first() == Some(&b':');
+        let after_header_start = bytes[..run.start].ends_with(b": ");
+        let dur_len = rest.get(1..).map_or(0, digit_run);
+        ((before_colon || after_header_start)
+            && common_prefix_len(&bytes[run.clone()], timestamp) >= 4)
+            || (run.len() >= 9
+                && before_colon
+                && dur_len > 0
+                && rest.get(1 + dur_len) == Some(&b';'))
     })
 }
 
@@ -719,24 +760,14 @@ fn has_header_fragment(command: &str, timestamp: &str) -> bool {
     if glued_semicolon || header_start {
         return true;
     }
-    let mut i = 0;
-    while i < bytes.len() {
-        let len = digit_run(&bytes[i..]);
-        if len == 0 {
-            i += 1;
-            continue;
-        }
-        if bytes.get(i + len) == Some(&b';') && (i == 0 || !bytes[i - 1].is_ascii_whitespace()) {
-            return true;
-        }
+    digit_runs(bytes).any(|run| {
+        let glued = run.start == 0 || !bytes[run.start - 1].is_ascii_whitespace();
         // A piece of this timestamp, or a whole one from nearby.
-        let shared = common_prefix_len(&bytes[i..i + len], timestamp);
-        if shared >= 3 || (shared == 2 && len == 2) {
-            return true;
-        }
-        i += len;
-    }
-    false
+        let shared = common_prefix_len(&bytes[run.clone()], timestamp);
+        (glued && bytes.get(run.end) == Some(&b';'))
+            || shared >= 3
+            || (shared == 2 && run.len() == 2)
+    })
 }
 
 fn truncate_command(command: &mut String, ctx: &Context, line_no: usize, raw_entry: &[u8]) {

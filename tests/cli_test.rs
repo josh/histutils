@@ -1538,6 +1538,40 @@ mod zsh {
     }
 
     #[test]
+    fn fix_drops_lone_entries_with_timestamp_pieces() {
+        let temp_file = TempFile::with_content(
+            "\
+: 1700000000:0;make check
+: 1700000000:0;ls 1700000:0;jj
+: 1700000100:0;git st1699990000:0;jj
+: 1700000200:0;cd: 17000
+",
+        );
+
+        let (stdout, stderr) = fix_zsh(&[temp_file.path_str()]);
+
+        assert_eq!(stdout, ": 1700000000:0;make check\n");
+        assert_eq!(stderr, "dropped 3 corrupted entries\n");
+    }
+
+    #[test]
+    fn fix_keeps_commands_with_timestamp_like_numbers() {
+        let input = "\
+: 1700000000:0;kill 17000
+: 1700000000:0;curl localhost:1700/health
+: 1700000000:0;date -r 1700000000
+: 1700000100:0;echo 1700:
+: 1700000200:0;echo 1700:
+";
+        let temp_file = TempFile::with_content(input);
+
+        let (stdout, stderr) = fix_zsh(&[temp_file.path_str()]);
+
+        assert_eq!(stdout, input);
+        assert_eq!(stderr, "");
+    }
+
+    #[test]
     fn fix_leaves_untimestamped_entries_alone() {
         let input = "cargo build --re\ncargo build --release\n";
         let temp_file = TempFile::with_content(input);
