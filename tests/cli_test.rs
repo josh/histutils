@@ -1425,6 +1425,141 @@ mod zsh {
         assert!(stderr.contains("fixing corrupted header in command"));
     }
 
+    /// Runs `--fix` over zsh history files and returns stdout and stderr.
+    fn fix_zsh(paths: &[&str]) -> (String, String) {
+        let mut args = vec!["--fix", "--output-format", "zsh"];
+        args.extend_from_slice(paths);
+        let output = histutils(&args);
+        assert!(output.status.success(), "{output:?}");
+        (
+            String::from_utf8(output.stdout).expect("failed to convert to string"),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    // Copies of "cargo build --release" mangled by a concurrent writer.
+    const SPLICED_HISTORY: &str = "\
+: 1700000000:0;cargo build --release
+: 1700000000:0;cargo build --relmake check
+: 1700000000:0;cargo build --re
+: 1700000000:0;cargo build --relea;jj
+: 1700000000:0;cargo build --release: 1700000007:0;jj
+: 1700000060:0;make check
+";
+
+    #[test]
+    fn fix_collapses_spliced_variants() {
+        let temp_file = TempFile::with_content(SPLICED_HISTORY);
+
+        let (stdout, stderr) = fix_zsh(&[temp_file.path_str()]);
+
+        assert_eq!(
+            stdout,
+            ": 1700000000:0;cargo build --release\n: 1700000060:0;make check\n"
+        );
+        assert_eq!(stderr, "dropped 4 corrupted entries\n");
+    }
+
+    #[test]
+    fn fix_cleanup_is_idempotent() {
+        let temp_file = TempFile::with_content(SPLICED_HISTORY);
+        let (first, _) = fix_zsh(&[temp_file.path_str()]);
+        let cleaned = TempFile::with_content(&first);
+
+        let (second, stderr) = fix_zsh(&[cleaned.path_str()]);
+
+        assert_eq!(second, first);
+        assert_eq!(stderr, "");
+    }
+
+    #[test]
+    fn fix_cleanup_ignores_input_order() {
+        // Two variants tie on every measure but their text, so each machine
+        // must pick the same one whichever file it lists first.
+        let a = TempFile::with_content(
+            ": 1700000000:0;cargo build --relmake check\n: 1700000060:0;make check\n",
+        );
+        let b = TempFile::with_content(": 1700000000:0;cargo build --release\n");
+
+        let (forward, _) = fix_zsh(&[a.path_str(), b.path_str()]);
+        let (backward, _) = fix_zsh(&[b.path_str(), a.path_str()]);
+
+        assert_eq!(forward, backward);
+        assert_eq!(
+            forward,
+            ": 1700000000:0;cargo build --release\n: 1700000060:0;make check\n"
+        );
+    }
+
+    #[test]
+    fn fix_drops_zero_filled_entries() {
+        let temp_file =
+            TempFile::with_bytes(b": 1788000000:0;echo ok\n: 1788000001:0;echo \0\0\0\0\0\0\n");
+
+        let (stdout, stderr) = fix_zsh(&[temp_file.path_str()]);
+
+        assert_eq!(stdout, ": 1788000000:0;echo ok\n");
+        assert!(
+            stderr.ends_with("dropped 1 corrupted entries\n"),
+            "got {stderr}"
+        );
+    }
+
+    #[test]
+    fn fix_keeps_distinct_same_second_commands() {
+        // History imported without timestamps shares one backfilled second.
+        let input = "\
+: 1700000500:0;cd ~/Documents
+: 1700000500:0;cd ~/Downloads
+: 1700000500:0;cd src
+: 1700000500:0;make check; printf \"lint exit status: %s\\n\" \"$?\"
+: 1700000500:0;make check; printf \"linter exit status: %s\\n\" \"$?\"
+";
+        let temp_file = TempFile::with_content(input);
+
+        let (stdout, stderr) = fix_zsh(&[temp_file.path_str()]);
+
+        assert_eq!(stdout, input);
+        assert_eq!(stderr, "");
+    }
+
+    #[test]
+    fn fix_keeps_commands_seen_at_other_timestamps() {
+        let input = "\
+: 1700000000:0;rg pass
+: 1700000100:0;rg passthru
+: 1700000100:0;rg pass
+";
+        let temp_file = TempFile::with_content(input);
+
+        let (stdout, _) = fix_zsh(&[temp_file.path_str()]);
+
+        assert_eq!(stdout, input);
+    }
+
+    #[test]
+    fn fix_leaves_untimestamped_entries_alone() {
+        let input = "cargo build --re\ncargo build --release\n";
+        let temp_file = TempFile::with_content(input);
+
+        let output = histutils(&["--fix", "--output-format", "sh", temp_file.path_str()]);
+
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), input);
+    }
+
+    #[test]
+    fn zero_filled_first_line_is_still_zsh() {
+        let temp_file = TempFile::with_bytes(b"\0\0\0\0\n: 1700000000:3;echo ok\n");
+
+        let output = histutils(&["--output-format", "zsh", temp_file.path_str()]);
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b": 1700000000:3;echo ok\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("setting timestamp"), "got {stderr}");
+    }
+
     #[test]
     fn fix_recovers_timestamp_for_sh_entries() {
         // In an sh history file the embedded header is the only record of

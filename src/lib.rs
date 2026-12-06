@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, Cursor, Read, Result as IoResult, Write};
 
 use std::path::PathBuf;
@@ -116,7 +116,9 @@ where
             saw_comment = true;
             continue;
         }
-        if line.iter().all(u8::is_ascii_whitespace) {
+        // A line starting with NUL is a zero-filled hole left by an
+        // interrupted write, not a record of any history format.
+        if line.iter().all(u8::is_ascii_whitespace) || line.first() == Some(&0) {
             continue;
         }
         if line.starts_with(b"- cmd:") {
@@ -197,7 +199,14 @@ where
         entries_iterators.push(file_entries.into_iter());
     }
 
-    let entries: Vec<_> = merge_history_entries(entries_iterators).collect();
+    let mut entries: Vec<_> = merge_history_entries(entries_iterators).collect();
+
+    if ctx.fix {
+        let dropped = drop_corrupted_entries(&mut entries);
+        if dropped > 0 {
+            eprintln!("dropped {dropped} corrupted entries");
+        }
+    }
 
     Ok(HistoryEntries {
         entries,
@@ -479,6 +488,255 @@ fn extract_corrupted_entity(entry: &HistoryEntry) -> Option<HistoryEntry> {
     }
 
     Some(fixed_entry)
+}
+
+/// Drops entries mangled by concurrent writers of one history file.
+///
+/// Interleaved writes splice pieces of neighboring lines into an entry that
+/// still starts with a valid header, so each mangled copy parses as a new
+/// command at the timestamp of the line it was spliced into. Returns the
+/// number of entries dropped.
+fn drop_corrupted_entries(entries: &mut Vec<HistoryEntry>) -> usize {
+    let before = entries.len();
+    entries.retain(|entry| {
+        !has_embedded_header(&entry.command) && !has_replacement_run(&entry.command)
+    });
+    // Dropping copies can single out others, so repeat until nothing
+    // changes; otherwise every later run would drop a few more.
+    while collapse_variants_pass(entries) > 0 {}
+    before - entries.len()
+}
+
+fn collapse_variants_pass(entries: &mut Vec<HistoryEntry>) -> usize {
+    let mut keep = vec![true; entries.len()];
+    let mut occurrences: HashMap<&str, usize> = HashMap::new();
+    for entry in entries.iter() {
+        *occurrences.entry(entry.command.as_str()).or_default() += 1;
+    }
+
+    let mut commands: Vec<&str> = occurrences.keys().copied().collect();
+    commands.sort_unstable();
+
+    let mut offset = 0;
+    for group in entries.chunk_by(|a, b| a.timestamp == b.timestamp) {
+        if let Some(timestamp) = group[0].timestamp {
+            let timestamp = timestamp.to_string();
+            collapse_variants(
+                group,
+                &timestamp,
+                &occurrences,
+                &commands,
+                &mut keep[offset..offset + group.len()],
+            );
+        }
+        offset += group.len();
+    }
+
+    let dropped = keep.iter().filter(|keep| !**keep).count();
+    let mut keep = keep.into_iter();
+    entries.retain(|_| keep.next().unwrap_or(true));
+    dropped
+}
+
+/// Within one timestamp, keeps one command of each cluster of variants that
+/// share a prefix, dropping the variants that show signs of splicing.
+///
+/// A command seen at any other timestamp is never dropped here: it was typed
+/// for real, and same-second groups of distinct commands are common when
+/// history without timestamps was imported with one backfilled timestamp.
+fn collapse_variants(
+    group: &[HistoryEntry],
+    timestamp: &str,
+    occurrences: &HashMap<&str, usize>,
+    commands: &[&str],
+    keep: &mut [bool],
+) {
+    let command = |i: usize| group[i].command.as_str();
+    // Sorted, every variant of a command comes before the first command
+    // that matches nothing in the current cluster.
+    let mut members: Vec<usize> = (0..group.len()).filter(|&i| keep[i]).collect();
+    members.sort_unstable_by_key(|&i| command(i));
+    let mut clusters = Vec::new();
+    let mut start = 0;
+    for end in 1..=members.len() {
+        if members.get(end).is_none_or(|&next| {
+            !members[start..end]
+                .iter()
+                .any(|&member| are_variants(command(member), command(next)))
+        }) {
+            clusters.push(&members[start..end]);
+            start = end;
+        }
+    }
+
+    for cluster in clusters.into_iter().filter(|cluster| cluster.len() > 1) {
+        let fragment: Vec<bool> = cluster
+            .iter()
+            .map(|&x| has_header_fragment(command(x), timestamp))
+            .collect();
+        let seen = |x: usize| occurrences.get(command(x)).copied().unwrap_or(0);
+        let overlap = |x: usize| -> usize {
+            cluster
+                .iter()
+                .filter(|&&y| y != x)
+                .map(|&y| common_prefix_len(command(x), command(y)))
+                .sum()
+        };
+        // A short cut of a longer clean command ("jj des") can recur at
+        // other timestamps by chance, so it never outranks that command.
+        let truncated: Vec<bool> = cluster
+            .iter()
+            .map(|&x| {
+                cluster.iter().zip(&fragment).any(|(&y, &dirty)| {
+                    !dirty
+                        && command(y).len() > command(x).len()
+                        && command(y).starts_with(command(x))
+                        && splits_mid_word(command(y), command(x))
+                })
+            })
+            .collect();
+        // The original shares the most with its mangled copies. Ties break
+        // on the text, not input order, so every machine merging the same
+        // entries picks the same survivor.
+        let survivor = (0..cluster.len())
+            .max_by_key(|&i| {
+                let x = cluster[i];
+                (
+                    !fragment[i],
+                    !truncated[i],
+                    seen(x),
+                    overlap(x),
+                    std::cmp::Reverse(command(x)),
+                )
+            })
+            .unwrap_or_default();
+        let original = command(cluster[survivor]);
+        for (i, &x) in cluster.iter().enumerate() {
+            if i != survivor
+                && seen(x) < 2
+                && (fragment[i] || is_splice_of(command(x), original, commands))
+            {
+                keep[x] = false;
+            }
+        }
+    }
+}
+
+/// Whether `variant` is `original` cut off mid-word and, if anything
+/// follows, continued with the start of another command, as when another
+/// writer's line overwrote the rest of it. Distinct commands typed in the
+/// same second rarely look like that.
+fn is_splice_of(variant: &str, original: &str, commands: &[&str]) -> bool {
+    if !splits_mid_word(variant, original) {
+        return false;
+    }
+    let tail = &variant.as_bytes()[common_prefix_len(variant, original)..];
+    if tail.is_empty() {
+        return true;
+    }
+    // One byte matches the start of some command too easily to mean anything.
+    if tail.len() < 2 {
+        return false;
+    }
+    let need = tail.len().min(4);
+    let next = commands.partition_point(|command| command.as_bytes() < tail);
+    [next.checked_sub(1), Some(next)]
+        .into_iter()
+        .flatten()
+        .filter_map(|index| commands.get(index))
+        .any(|command| common_prefix_len(command, tail) >= need)
+}
+
+fn common_prefix_len(a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> usize {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Shortest shared prefix that marks two same-second commands as variants.
+const VARIANT_PREFIX_LEN: usize = 3;
+
+fn are_variants(a: &str, b: &str) -> bool {
+    common_prefix_len(a, b) >= VARIANT_PREFIX_LEN || a.starts_with(b) || b.starts_with(a)
+}
+
+/// Whether `variant` departs from `original` in the middle of a word.
+///
+/// Interleaved writes cut lines at arbitrary bytes, so a mangled copy
+/// usually leaves its original mid-word ("jj sh" from "jj show"), while
+/// distinct commands typed in the same second tend to differ after a
+/// separator ("cd src" and "cd docs").
+fn splits_mid_word(variant: &str, original: &str) -> bool {
+    let len = common_prefix_len(variant, original);
+    let (variant, original) = (variant.as_bytes(), original.as_bytes());
+    if len == 0 || variant == original {
+        return false;
+    }
+    let next = original.get(len).or_else(|| variant.get(len));
+    variant[len - 1].is_ascii_alphanumeric() && next.is_some_and(u8::is_ascii_alphanumeric)
+}
+
+fn digit_run(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count()
+}
+
+/// Whether a complete `: <timestamp>:<duration>;` header appears inside the command.
+fn has_embedded_header(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    command.match_indices(": ").any(|(start, _)| {
+        let rest = &bytes[start + 2..];
+        let ts_len = digit_run(rest);
+        if !(9..=10).contains(&ts_len) || rest.get(ts_len) != Some(&b':') {
+            return false;
+        }
+        let rest = &rest[ts_len + 1..];
+        let dur_len = digit_run(rest);
+        dur_len > 0 && rest.get(dur_len) == Some(&b';')
+    })
+}
+
+/// Whether the command holds bytes zeroed by a concurrent truncation.
+fn has_replacement_run(command: &str) -> bool {
+    command.contains("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+}
+
+/// Whether the command carries a piece of a history header: a semicolon
+/// glued between words, a duration glued to a semicolon, `: ` before a
+/// digit, a trailing colon, or a piece of a nearby timestamp.
+fn has_header_fragment(command: &str, timestamp: &str) -> bool {
+    let bytes = command.as_bytes();
+    if bytes.last() == Some(&b':') {
+        return true;
+    }
+    let glued_semicolon = bytes.windows(3).any(|window| {
+        window[1] == b';' && !window[0].is_ascii_whitespace() && !window[2].is_ascii_whitespace()
+    });
+    let header_start = bytes
+        .windows(3)
+        .any(|window| window[..2] == *b": " && window[2].is_ascii_digit());
+    if glued_semicolon || header_start {
+        return true;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let len = digit_run(&bytes[i..]);
+        if len == 0 {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + len) == Some(&b';') && (i == 0 || !bytes[i - 1].is_ascii_whitespace()) {
+            return true;
+        }
+        // A piece of this timestamp, or a whole one from nearby.
+        let shared = common_prefix_len(&bytes[i..i + len], timestamp);
+        if shared >= 3 || (shared == 2 && len == 2) {
+            return true;
+        }
+        i += len;
+    }
+    false
 }
 
 fn truncate_command(command: &mut String, ctx: &Context, line_no: usize, raw_entry: &[u8]) {
