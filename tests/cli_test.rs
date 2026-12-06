@@ -6,6 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Returns a temp path no other test, or concurrent test run, will use.
+fn unique_temp_path() -> PathBuf {
+    let pid = u128::from(process::id()); // 32 bits on all tier-1 platforms
+    let n = u128::from(COUNTER.fetch_add(1, Ordering::Relaxed));
+    std::env::temp_dir().join(format!("histutils_test_{}", (pid << 96) | n))
+}
+
 /// Helper struct for creating temporary test files that are automatically cleaned up
 struct TempFile {
     path: PathBuf,
@@ -14,11 +21,7 @@ struct TempFile {
 impl TempFile {
     /// Creates a new temporary file with the given content
     fn with_content(content: &str) -> Self {
-        let temp_dir = std::env::temp_dir();
-        let pid = u128::from(process::id()); // 32 bits on all tier-1 platforms
-        let n = u128::from(COUNTER.fetch_add(1, Ordering::Relaxed));
-        let unique_id = (pid << 96) | n;
-        let temp_file = temp_dir.join(format!("histutils_test_{unique_id}"));
+        let temp_file = unique_temp_path();
         std::fs::write(&temp_file, content).expect("failed to write temp file");
 
         Self { path: temp_file }
@@ -26,11 +29,7 @@ impl TempFile {
 
     /// Creates a new temporary file with the given raw bytes
     fn with_bytes(bytes: &[u8]) -> Self {
-        let temp_dir = std::env::temp_dir();
-        let pid = u128::from(process::id()); // 32 bits on all tier-1 platforms
-        let n = u128::from(COUNTER.fetch_add(1, Ordering::Relaxed));
-        let unique_id = (pid << 96) | n;
-        let temp_file = temp_dir.join(format!("histutils_test_{unique_id}"));
+        let temp_file = unique_temp_path();
         std::fs::write(&temp_file, bytes).expect("failed to write temp file");
 
         Self { path: temp_file }
@@ -47,6 +46,48 @@ impl TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Temporary directory that is removed with its contents on drop.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let path = unique_temp_path();
+        std::fs::create_dir(&path).expect("failed to create temp dir");
+        Self { path }
+    }
+
+    fn file(&self, name: &str) -> String {
+        self.path
+            .join(name)
+            .to_str()
+            .expect("temp dir path is not valid UTF-8")
+            .to_string()
+    }
+
+    fn entries(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.path)
+            .expect("failed to read temp dir")
+            .map(|entry| {
+                entry
+                    .expect("failed to read dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -100,11 +141,7 @@ fn test_data_str(name: &str) -> &'static str {
 
 /// Writes the specified test data to a temporary file and returns the path.
 fn test_data_file(name: &str) -> String {
-    let temp_dir = std::env::temp_dir();
-    let pid = u128::from(process::id());
-    let n = u128::from(COUNTER.fetch_add(1, Ordering::Relaxed));
-    let unique_id = (pid << 96) | n;
-    let temp_file = temp_dir.join(format!("histutils_test_{unique_id}"));
+    let temp_file = unique_temp_path();
     std::fs::write(&temp_file, test_data(name)).expect("failed to write temp file");
     temp_file
         .to_str()
@@ -594,6 +631,183 @@ fn writes_to_stdout_and_file() {
     let file_output =
         std::fs::read_to_string(&output_file.path).expect("failed to read output file");
     assert_eq!(file_output, input_str);
+}
+
+#[test]
+fn output_file_is_replaced_without_leftovers() {
+    let dir = TempDir::new();
+    let input = dir.file("input");
+    let out = dir.file("out");
+    std::fs::write(&input, ": 123:0;echo hello\n").unwrap();
+    std::fs::write(&out, "old contents\n").unwrap();
+
+    let output = histutils(&["--output", &out, &input]);
+
+    assert!(output.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        ": 123:0;echo hello\n"
+    );
+    assert_eq!(dir.entries(), ["input", "out"]);
+}
+
+#[test]
+fn same_file_input_output_round_trips() {
+    let input_str = ": 123:0;echo one\n: 124:3;echo two \\\n  continued\n";
+    let temp_file = TempFile::with_content(input_str);
+
+    let output = histutils(&["--output", temp_file.path_str(), temp_file.path_str()]);
+
+    assert!(output.status.success());
+    assert_eq!(std::fs::read_to_string(&temp_file.path).unwrap(), input_str);
+}
+
+#[test]
+fn output_through_symlink_keeps_link() {
+    let dir = TempDir::new();
+    let input = dir.file("input");
+    let real = dir.file("real");
+    let link = dir.file("link");
+    std::fs::write(&input, ": 123:0;echo hello\n").unwrap();
+    std::fs::write(&real, "old contents\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let output = histutils(&["--output", &link, &input]);
+
+    assert!(output.status.success());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&real).unwrap(),
+        ": 123:0;echo hello\n"
+    );
+}
+
+#[test]
+fn output_preserves_existing_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let input = dir.file("input");
+    let out = dir.file("out");
+    std::fs::write(&input, ": 123:0;echo hello\n").unwrap();
+    std::fs::write(&out, "").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    let output = histutils(&["--output", &out, &input]);
+
+    assert!(output.status.success());
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+}
+
+#[test]
+fn new_output_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let input = dir.file("input");
+    let out = dir.file("out");
+    std::fs::write(&input, ": 123:0;echo hello\n").unwrap();
+
+    let output = histutils(&["--output", &out, &input]);
+
+    assert!(output.status.success());
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn output_to_dev_null() {
+    let input_file = TempFile::with_content(": 123:0;echo hello\n");
+
+    let output = histutils(&["--output", "/dev/null", input_file.path_str()]);
+
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"");
+}
+
+#[test]
+fn unwritable_output_directory_keeps_original() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let input = TempFile::with_content(": 123:0;echo hello\n");
+    let out = dir.file("out");
+    std::fs::write(&out, "original\n").unwrap();
+    std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root ignores directory permissions, so there is nothing to test.
+    let writable = std::fs::write(dir.file("probe"), "").is_ok();
+
+    let output = histutils(&["--output", &out, input.path_str()]);
+
+    std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if writable {
+        return;
+    }
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with(&format!("{out}: ")), "got {stderr}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "original\n");
+    assert_eq!(dir.entries(), ["out"]);
+}
+
+#[test]
+fn concurrent_writers_never_interleave() {
+    let dir = TempDir::new();
+    let out = dir.file("out");
+    let inputs: Vec<String> = (0..8)
+        .map(|writer| {
+            let mut content = String::new();
+            for i in 0..20_000 {
+                writeln!(
+                    content,
+                    ": {}:{};echo writer {writer} command {i}",
+                    1_000_000_000 + i,
+                    writer
+                )
+                .unwrap();
+            }
+            content
+        })
+        .collect();
+    let paths: Vec<String> = inputs
+        .iter()
+        .enumerate()
+        .map(|(writer, content)| {
+            let path = dir.file(&format!("input{writer}"));
+            std::fs::write(&path, content).unwrap();
+            path
+        })
+        .collect();
+
+    let children: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            Command::new(get_bin())
+                .args(["--output", &out, path])
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to spawn process")
+        })
+        .collect();
+    for child in children {
+        let output = child.wait_with_output().expect("failed to wait on child");
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        inputs.contains(&written),
+        "output is not exactly one writer's history"
+    );
+    let mut expected: Vec<String> = (0..8).map(|writer| format!("input{writer}")).collect();
+    expected.push("out".to_string());
+    assert_eq!(dir.entries(), expected);
 }
 
 #[test]

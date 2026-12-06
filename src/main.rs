@@ -1,7 +1,9 @@
 use histutils::{Context, HistoryFile, ShellFormat, parse_entries_with_ctx, write_entries};
 use std::env;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 
 fn main() -> io::Result<()> {
@@ -72,43 +74,88 @@ fn main() -> io::Result<()> {
 
         apply_limit(&mut history.entries, config.head, config.tail);
 
-        let mut writers = Vec::with_capacity(config.outputs.len());
         for path in &config.outputs {
-            if path == "-" {
-                writers.push(OutputWriter::Stdout(io::stdout()));
+            let result = if path == "-" {
+                write_stdout(&history.entries, fmt)
             } else {
-                match File::create(path) {
-                    Ok(f) => writers.push(OutputWriter::File(f)),
-                    Err(err) => {
-                        eprintln!("{path}: {err}");
-                        process::exit(1);
-                    }
+                replace_file(path, &history.entries, fmt)
+            };
+            if let Err(err) = result {
+                if path == "-" {
+                    eprintln!("{err}");
+                } else {
+                    eprintln!("{path}: {err}");
                 }
+                process::exit(1);
             }
         }
-
-        write_outputs(&mut writers, &history.entries, fmt);
     }
 
     Ok(())
 }
 
-fn write_outputs(
-    writers: &mut [OutputWriter],
+fn write_stdout(entries: &[histutils::HistoryEntry], fmt: ShellFormat) -> io::Result<()> {
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    match write_entries(&mut stdout, entries.iter().cloned(), fmt).and_then(|()| stdout.flush()) {
+        // A closed pipe (e.g. `histutils file | head`) is not an error, but
+        // the remaining outputs must still be written.
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+/// Writes `path` through a temporary file renamed over it, so readers and
+/// concurrent writers never see a partial file.
+fn replace_file(
+    path: &str,
     entries: &[histutils::HistoryEntry],
     fmt: ShellFormat,
-) {
-    for writer in writers {
-        if let Err(err) = write_entries(writer, entries.iter().cloned(), fmt) {
-            // A closed pipe (e.g. `histutils file | head`) is not an error,
-            // but the remaining outputs must still be written.
-            if err.kind() == io::ErrorKind::BrokenPipe {
-                continue;
-            }
-            eprintln!("{err}");
-            process::exit(1);
-        }
+) -> io::Result<()> {
+    // Replace the file a symlink points to rather than the link itself.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let existing = fs::metadata(&target).ok();
+    // `/dev/null`, FIFOs and `>(cmd)` can only be written in place.
+    if existing.as_ref().is_some_and(|meta| !meta.is_file()) {
+        return write_file(File::create(&target)?, entries, fmt);
     }
+
+    // Hidden, and without the target's extension, so globs over the
+    // directory skip it while it is being written.
+    let mut name = OsString::from(".");
+    name.push(target.file_name().unwrap_or_default());
+    name.push(format!(".{}.tmp", process::id()));
+    let temp = target.with_file_name(name);
+
+    let result = write_new_file(&temp, existing.as_ref(), entries, fmt)
+        .and_then(|()| fs::rename(&temp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Creates `path`, private or with the permissions of `like`, and writes the entries.
+fn write_new_file(
+    path: &Path,
+    like: Option<&fs::Metadata>,
+    entries: &[histutils::HistoryEntry],
+    fmt: ShellFormat,
+) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    if let Some(meta) = like {
+        file.set_permissions(meta.permissions())?;
+    }
+    write_file(file, entries, fmt)
+}
+
+fn write_file(file: File, entries: &[histutils::HistoryEntry], fmt: ShellFormat) -> io::Result<()> {
+    let mut writer = BufWriter::new(file);
+    write_entries(&mut writer, entries.iter().cloned(), fmt)?;
+    writer.flush()
 }
 
 fn open_history_files(paths: Vec<String>) -> Vec<HistoryFile<InputReader>> {
@@ -374,27 +421,6 @@ impl BufRead for InputReader {
         match self {
             InputReader::Stdin(reader) => reader.read_line(buf),
             InputReader::File(reader) => reader.read_line(buf),
-        }
-    }
-}
-
-enum OutputWriter {
-    Stdout(io::Stdout),
-    File(File),
-}
-
-impl Write for OutputWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            OutputWriter::Stdout(stdout) => stdout.write(buf),
-            OutputWriter::File(file) => file.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            OutputWriter::Stdout(stdout) => stdout.flush(),
-            OutputWriter::File(file) => file.flush(),
         }
     }
 }
