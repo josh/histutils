@@ -158,30 +158,29 @@ fn write_file(file: File, entries: &[histutils::HistoryEntry], fmt: ShellFormat)
     writer.flush()
 }
 
-fn open_history_files(paths: Vec<String>) -> Vec<HistoryFile<InputReader>> {
-    paths
-        .into_iter()
-        .map(|p| {
-            if p == "-" {
-                HistoryFile {
-                    reader: InputReader::Stdin(BufReader::new(io::stdin())),
-                    path: None,
-                }
-            } else {
-                let f = match File::open(&p) {
-                    Ok(f) => f,
-                    Err(err) => {
-                        eprintln!("{p}: {err}");
-                        process::exit(1);
-                    }
-                };
-                HistoryFile {
-                    reader: InputReader::File(BufReader::new(f)),
-                    path: Some(std::path::PathBuf::from(p)),
-                }
+/// Opens each input only when reached: every `-` locks stdin, so holding two
+/// at once would deadlock.
+fn open_history_files(paths: Vec<String>) -> impl Iterator<Item = HistoryFile<InputReader>> {
+    paths.into_iter().map(|p| {
+        if p == "-" {
+            HistoryFile {
+                reader: InputReader::Stdin(io::stdin().lock()),
+                path: None,
             }
-        })
-        .collect()
+        } else {
+            let f = match File::open(&p) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("{p}: {err}");
+                    process::exit(1);
+                }
+            };
+            HistoryFile {
+                reader: InputReader::File(BufReader::new(f)),
+                path: Some(std::path::PathBuf::from(p)),
+            }
+        }
+    })
 }
 
 fn apply_limit(
@@ -382,7 +381,7 @@ fn parse_limit(value: &str, flag: &str) -> Result<usize, ArgError> {
 }
 
 enum InputReader {
-    Stdin(BufReader<io::Stdin>),
+    Stdin(io::StdinLock<'static>),
     File(BufReader<File>),
 }
 

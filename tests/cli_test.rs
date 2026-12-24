@@ -387,6 +387,14 @@ fn bare_dash_is_still_stdin() {
 }
 
 #[test]
+fn repeated_bare_dash_reads_stdin_once() {
+    let output = histutils_with_stdin(&["--count", "-", "-"], b"echo hello\n");
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+}
+
+#[test]
 fn double_dash_ends_options() {
     let dir = std::env::temp_dir().join(format!(
         "histutils_test_dashdir_{}_{}",
